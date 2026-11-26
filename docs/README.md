@@ -67,6 +67,12 @@ usage module (`usage.go`); gemini, cursor, kimi and kimi-code have none.
   wrappers keep the old empty-on-error behavior.
 - The CLI prints successful agents' JSON on stdout, lists failed agents on
   stderr (`agent scan failed: …`) and exits `1`; usage errors exit `2`.
+- The session index reports the same way: `Refresh` returns a `*RefreshError`
+  whose `Agents` lists the agents it could not re-scan (their previous rows
+  stay) and whose `IndexErr` is non-nil only when the index database itself
+  failed. Indexed reads (`search`, `sessions --index`) therefore list the
+  healthy agents and report a failed one like any other scan failure instead of
+  aborting.
 - Scans share a process-wide file-work budget (`FileConcurrency` = 16) across
   every agent, and JSONL usage extraction streams files instead of loading
   them whole.

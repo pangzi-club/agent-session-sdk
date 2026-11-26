@@ -49,6 +49,36 @@ type RefreshStats struct {
 	Failures int `json:"failures"`
 }
 
+// RefreshError is the error Refresh returns when not every selected agent could
+// be re-scanned. Agents lists the agents whose scan or signature failed; their
+// previous rows and signatures are kept, so every other agent is still up to
+// date and the next Refresh retries them. IndexErr is non-nil when the index
+// database itself failed: the refresh stopped there and the agents after it
+// were not written.
+type RefreshError struct {
+	Agents   []AgentScanFailure
+	IndexErr error
+}
+
+func (e *RefreshError) Error() string {
+	errs := e.Unwrap()
+	if len(errs) == 0 {
+		return "session index refresh failed"
+	}
+	return errors.Join(errs...).Error()
+}
+
+func (e *RefreshError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Agents)+1)
+	if e.IndexErr != nil {
+		errs = append(errs, e.IndexErr)
+	}
+	for _, failure := range e.Agents {
+		errs = append(errs, failure)
+	}
+	return errs
+}
+
 // SessionIndexPath returns <home>/.agent-session-sdk/home.sqlite. AGENT_SESSION_INDEX_DB
 // overrides it for callers that want a test or explicitly shared database.
 func SessionIndexPath(home string) string {
@@ -99,7 +129,9 @@ func (index *SessionIndex) Close() error {
 
 // Refresh updates changed agents. With no agentIDs every registered agent is
 // checked. Scanner failures leave an agent's old indexed rows and signature
-// intact so the next Refresh retries that agent.
+// intact so the next Refresh retries that agent; they come back as a
+// *RefreshError with a nil IndexErr, so a caller can still use the refreshed
+// rows of every other agent.
 func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 	index.refresh.Lock()
 	defer index.refresh.Unlock()
@@ -163,7 +195,8 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 		return stats, abortErr
 	}
 
-	failures := []error{}
+	agentFailures := []AgentScanFailure{}
+	var indexErr error
 	for _, result := range results {
 		if result.skipped {
 			continue
@@ -174,7 +207,7 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 			if err == nil {
 				err = result.scanErr
 			}
-			failures = append(failures, AgentScanFailure{AgentID: result.def.id, AgentName: result.def.name,
+			agentFailures = append(agentFailures, AgentScanFailure{AgentID: result.def.id, AgentName: result.def.name,
 				Directory: result.storeRoot, Err: err})
 			continue
 		}
@@ -189,13 +222,13 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 		if err := index.replaceAgentSessions(result.def.id, signature, sessions); err != nil {
 			// The index db itself is failing: report it ahead of the collected
 			// agent failures and stop writing.
-			failures = append([]error{fmt.Errorf("update index rows for %s: %w", result.def.id, err)}, failures...)
+			indexErr = fmt.Errorf("update index rows for %s: %w", result.def.id, err)
 			break
 		}
 		stats.Scanned++
 	}
-	if len(failures) != 0 {
-		return stats, errors.Join(failures...)
+	if len(agentFailures) != 0 || indexErr != nil {
+		return stats, &RefreshError{Agents: agentFailures, IndexErr: indexErr}
 	}
 	return stats, nil
 }

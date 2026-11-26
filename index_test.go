@@ -2,6 +2,7 @@ package agentsession
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -148,12 +149,40 @@ func TestSessionIndexRefreshReportsFailureAndRetainsRows(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "claude") {
 		t.Fatalf("refresh error = %v, want a Claude scan failure", err)
 	}
+	var refreshErr *RefreshError
+	if !errors.As(err, &refreshErr) || refreshErr.IndexErr != nil || len(refreshErr.Agents) != 1 ||
+		refreshErr.Agents[0].AgentID != "claude" {
+		t.Fatalf("refresh error = %v, want a Claude-only scan failure with a healthy index", err)
+	}
 	if stats.Failures != 1 || stats.Scanned != 0 {
 		t.Fatalf("refresh stats = %+v, want exactly one failure", stats)
 	}
 	session, getErr := index.Get("claude", "sess-1")
 	if getErr != nil || session.Title == nil || *session.Title != "Keep me" {
 		t.Fatalf("previous indexed session = %+v, %v", session, getErr)
+	}
+}
+
+// A scan failure is reported per agent while every other agent is still
+// refreshed, so a caller can keep using the index for the healthy agents.
+func TestSessionIndexRefreshKeepsHealthyAgentsWhenOneFails(t *testing.T) {
+	home := t.TempDir()
+	writeClaudeIndexFixture(t, home, "sess-1", "Keep me", "2026-11-06T02:25:32.506Z")
+	writeFile(t, filepath.Join(home, ".codex", "sessions"), "not a directory")
+	index, err := OpenSessionIndex(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	_, err = index.Refresh()
+	var refreshErr *RefreshError
+	if !errors.As(err, &refreshErr) || refreshErr.IndexErr != nil || len(refreshErr.Agents) != 1 ||
+		refreshErr.Agents[0].AgentID != "codex" {
+		t.Fatalf("refresh error = %v, want a Codex-only scan failure with a healthy index", err)
+	}
+	if session, err := index.Get("claude", "sess-1"); err != nil || session.Title == nil || *session.Title != "Keep me" {
+		t.Fatalf("healthy agent rows = %+v, err = %v, want the refreshed Claude session", session, err)
 	}
 }
 

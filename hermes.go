@@ -4,19 +4,25 @@ package agentsession
 // the sessions table in ~/.hermes/state.db (hidden / archived rows are filtered out).
 // Most sessions are not tied to a filesystem workspace (feishu / cron / desktop sources),
 // so workspace groups them under the `Hermes | <source>` pseudo path.
-// Same as TS: failing to open the db returns an error (the caller treats it as "no sessions").
+// Hermes creates state.db with its first persisted session, so an installed
+// store without it simply has no sessions; any other open failure is an error.
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 )
 
 // ScanHermes aligns with scanHermes.
 func ScanHermes(agentDir string) ([]SessionInfo, error) {
-	dbPath := filepath.Join(agentDir, "state.db")
-	db, err := OpenSQLite(dbPath)
+	db, dbPath, err := openHermesState(agentDir)
 	if err != nil {
 		return nil, err
+	}
+	if db == nil {
+		return []SessionInfo{}, nil
 	}
 	defer db.Close()
 	rows, err := QueryMaps(db, "SELECT * FROM sessions")
@@ -44,6 +50,24 @@ func ScanHermes(agentDir string) ([]SessionInfo, error) {
 		})
 	}
 	return out, nil
+}
+
+// openHermesState opens Hermes' session database and returns a nil db when
+// the store has none yet. Hermes creates state.db with its first persisted
+// session, so an installed store without it has no sessions: an empty store,
+// not a broken one. A store path that is not a directory (Windows reports a
+// file-as-directory miss as not-exist too) and any other open failure come
+// back as errors.
+func openHermesState(agentDir string) (*sql.DB, string, error) {
+	dbPath := filepath.Join(agentDir, "state.db")
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		if info, dirErr := os.Lstat(agentDir); dirErr == nil && info.IsDir() {
+			return nil, dbPath, nil
+		}
+		return nil, dbPath, err
+	}
+	db, err := OpenSQLite(dbPath)
+	return db, dbPath, err
 }
 
 // hermesWorkspace aligns with hermes.ts: cwd wins; otherwise group by source

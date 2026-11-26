@@ -78,6 +78,11 @@ Set `AGENT_SESSION_INDEX_DB` to use another SQLite path. The index is a cache:
 schema and scanner versions invalidate it automatically, and source stores stay
 authoritative.
 
+`Refresh` returns a `*RefreshError` when some agents failed to re-scan:
+`Agents` lists them, their previous rows and signatures stay in place, and
+`IndexErr` is non-nil only when the index database itself failed. A caller can
+keep serving every other agent and retry the failed ones on the next refresh.
+
 Transcripts — `LoadTranscript` takes a `SessionInfo` from the scan (it locates
 the backing file through `FilePath`), so scan first, then load. `Cache` adds an
 LRU keyed by session that reloads when the store's size or mtime changes:
@@ -141,7 +146,10 @@ Additional indexed-read flags: `--index` (sessions/transcript), `--no-refresh`,
 Exit codes: `0` on success, `1` when output could not be produced or at least
 one selected agent store failed to scan, `2` for invalid usage. Failed agents
 are reported on stderr (`agent scan failed: …`) while successful agents' JSON
-still goes to stdout, so a partial failure never masquerades as "no data".
+still goes to stdout, so a partial failure never masquerades as "no data". The
+indexed `search` and `--index` reads behave the same: a failed agent keeps its
+previous rows instead of aborting the listing; only an index database error
+does.
 
 ```sh
 agent-session-sdk sessions --agent codex --pretty

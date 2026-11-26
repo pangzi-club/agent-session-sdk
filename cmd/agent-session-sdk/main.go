@@ -98,7 +98,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	switch command {
 	case "sessions":
 		if opts.index {
-			payload = listIndexedSessions(opts, stderr)
+			payload, failures = listIndexedSessions(opts, stderr)
 		} else {
 			report := agentsession.ScanSessionsDetailed(opts.home)
 			payload = filterSessions(report.Results, opts.agents)
@@ -115,7 +115,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	case "transcript":
 		payload = loadTranscript(opts, stderr)
 	case "search":
-		payload = searchIndexedSessions(opts, stderr)
+		payload, failures = searchIndexedSessions(opts, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand: %s\n\n", command)
 		fmt.Fprint(stderr, helpText)
@@ -304,19 +304,39 @@ func selectedAgentIDs(selected map[string]bool) []string {
 	return ids
 }
 
-func listIndexedSessions(opts *cliOptions, stderr *os.File) any {
+// openRefreshedIndex opens the session index and refreshes the selected
+// agents. When only some agents failed to re-scan, the index is still usable
+// (those agents keep their previous rows), so their failures are handed back
+// for the caller to report while the listing proceeds. Any other error is
+// reported and leaves no index to query.
+func openRefreshedIndex(opts *cliOptions, stderr *os.File) (*agentsession.SessionIndex, []agentsession.AgentScanFailure) {
 	index, err := agentsession.OpenSessionIndex(opts.home)
 	if err != nil {
 		fmt.Fprintf(stderr, "failed to open session index: %v\n", err)
-		return nil
+		return nil, nil
+	}
+	if opts.noRefresh {
+		return index, nil
+	}
+	_, err = index.Refresh(selectedAgentIDs(opts.agents)...)
+	var refreshErr *agentsession.RefreshError
+	if errors.As(err, &refreshErr) && refreshErr.IndexErr == nil {
+		return index, refreshErr.Agents
+	}
+	if err != nil {
+		index.Close()
+		fmt.Fprintf(stderr, "failed to refresh session index: %v\n", err)
+		return nil, nil
+	}
+	return index, nil
+}
+
+func listIndexedSessions(opts *cliOptions, stderr *os.File) (any, []agentsession.AgentScanFailure) {
+	index, failures := openRefreshedIndex(opts, stderr)
+	if index == nil {
+		return nil, nil
 	}
 	defer index.Close()
-	if !opts.noRefresh {
-		if _, err := index.Refresh(selectedAgentIDs(opts.agents)...); err != nil {
-			fmt.Fprintf(stderr, "failed to refresh session index: %v\n", err)
-			return nil
-		}
-	}
 	results, err := index.List(agentsession.SessionIndexQuery{
 		AgentIDs: selectedAgentIDs(opts.agents),
 		Limit:    opts.limit,
@@ -324,24 +344,17 @@ func listIndexedSessions(opts *cliOptions, stderr *os.File) any {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "failed to query session index: %v\n", err)
-		return nil
+		return nil, nil
 	}
-	return results
+	return results, failures
 }
 
-func searchIndexedSessions(opts *cliOptions, stderr *os.File) any {
-	index, err := agentsession.OpenSessionIndex(opts.home)
-	if err != nil {
-		fmt.Fprintf(stderr, "failed to open session index: %v\n", err)
-		return nil
+func searchIndexedSessions(opts *cliOptions, stderr *os.File) (any, []agentsession.AgentScanFailure) {
+	index, failures := openRefreshedIndex(opts, stderr)
+	if index == nil {
+		return nil, nil
 	}
 	defer index.Close()
-	if !opts.noRefresh {
-		if _, err := index.Refresh(selectedAgentIDs(opts.agents)...); err != nil {
-			fmt.Fprintf(stderr, "failed to refresh session index: %v\n", err)
-			return nil
-		}
-	}
 	results, err := index.List(agentsession.SessionIndexQuery{
 		AgentIDs: selectedAgentIDs(opts.agents),
 		Search:   opts.search,
@@ -350,9 +363,9 @@ func searchIndexedSessions(opts *cliOptions, stderr *os.File) any {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "failed to search session index: %v\n", err)
-		return nil
+		return nil, nil
 	}
-	return results
+	return results, failures
 }
 
 func loadTranscript(opts *cliOptions, stderr *os.File) any {

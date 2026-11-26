@@ -6,14 +6,10 @@ package agentsession
 // compacted = 0 (no tool_name) are prompts, tool rows are tool calls (compacted = 1 rows are compaction
 // replacement artifacts and don't count).
 // The session list reuses ScanHermes (same hidden / archived filtering and workspace grouping).
-// Same as TS: db missing/unopenable (hermes not installed) → empty; query failure → error (caller treats the agent as having no data).
+// Same as TS: a store without state.db → empty; an unreadable db or query failure → error
+// (caller treats the agent as having no data).
 
-import (
-	"errors"
-	"os"
-	"path/filepath"
-	"sort"
-)
+import "sort"
 
 type hermesEntryKind int
 
@@ -31,13 +27,12 @@ type hermesEntry struct {
 }
 
 func scanHermesUsage(agentDir string) (*usageModuleResult, error) {
-	dbPath := filepath.Join(agentDir, "state.db")
-	db, err := OpenSQLite(dbPath)
+	db, _, err := openHermesState(agentDir)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		// An absent store is normal; an unreadable or invalid one is a failure.
+		return nil, err
+	}
+	if db == nil {
+		// An installed store without state.db has no sessions yet.
 		return &usageModuleResult{
 			sessions: []SessionInfo{},
 			records:  []UsageRecord{},

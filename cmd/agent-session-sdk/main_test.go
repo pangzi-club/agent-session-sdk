@@ -154,6 +154,37 @@ func TestRunSearchUsesSessionIndex(t *testing.T) {
 	}
 }
 
+// Indexed reads refresh every agent. One broken agent must not abort them:
+// the healthy agents' results are printed, the failure is reported on stderr
+// and the exit code still signals an incomplete scan.
+func TestRunIndexedReadsKeepResultsWhenOneAgentFails(t *testing.T) {
+	home := t.TempDir()
+	writeCLICodexFixture(t, home)
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "projects"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"search", "--home", home, "rollout"},
+		{"sessions", "--index", "--home", home},
+	} {
+		exitCode, stdout, stderr := captureRun(t, args)
+		if exitCode != 1 {
+			t.Fatalf("%v: exit code = %d, want 1; stderr: %s", args, exitCode, stderr)
+		}
+		if !strings.Contains(stderr, "agent scan failed: claude") {
+			t.Fatalf("%v: stderr = %q, want the Claude failure", args, stderr)
+		}
+		if !strings.Contains(stdout, "rollout-cli-error-report") {
+			t.Fatalf("%v: results missed the indexed Codex session: %s", args, stdout)
+		}
+	}
+}
+
 func TestRunUsageCostAddsCostFields(t *testing.T) {
 	home := t.TempDir()
 	writeCLICodexFixture(t, home)

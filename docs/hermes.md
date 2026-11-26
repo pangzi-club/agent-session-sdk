@@ -154,10 +154,13 @@ column (a JSON **string** of OpenAI-style function calls):
 
 ## Session scanning → `SessionInfo`
 
-`ScanHermes` (`hermes.go:15`) opens `state.db` read-only and runs
-`SELECT * FROM sessions`. **An unopenable db or a failed query returns an error**
-(`nil, err`) — the caller (`ScanSessions`) treats that as "no Hermes sessions".
-This is the opposite of the usage path, which degrades to empty (see Quirks).
+`ScanHermes` (`hermes.go`) opens `state.db` read-only through
+`openHermesState` and runs `SELECT * FROM sessions`. Hermes creates
+`state.db` with its first persisted session, so **an installed store without it
+scans empty** (`[]SessionInfo{}, nil`), the same as the usage path. An absent
+store keeps returning `os.ErrNotExist` (the registry treats it as "not
+installed"); any other open failure or a failed query returns an error
+(`nil, err`).
 
 Per row:
 
@@ -350,10 +353,11 @@ only when non-empty).
 
 - **`canDeleteSessions` is `false`.** `registry.go:35` sets no `canDelete`; the
   library only reads, deletion is the consumer's job.
-- **Scanner errors, usage degrades.** `ScanHermes` returns an error on an
-  unopenable db / failed query (caller reports no sessions); `scanHermesUsage`
-  returns an empty result on an unopenable db (no module failure). The usage path
-  still propagates a `ScanHermes` error and a failed `messages` /
+- **No `state.db` yet means no sessions.** `ScanHermes` and `scanHermesUsage`
+  both go through `openHermesState`: a store directory without `state.db`
+  (installed, never used) scans empty and is never a failure. A store path that
+  is a regular file, an unreadable db and a failed query are errors. The usage
+  path still propagates a `ScanHermes` error and a failed `messages` /
   `session_model_usage` query.
 - **Workspace is never empty.** `cwd` → `Hermes | <source>` → `Hermes`. Sessions
   are never skipped for a missing workspace (unlike OpenCode); most Hermes
