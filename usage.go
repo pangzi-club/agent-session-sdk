@@ -4,7 +4,11 @@
 // session map) mirror agent-view's usage/scan.ts step by step.
 package agentsession
 
-import "sync"
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
 
 type usageModuleResult struct {
 	sessions []SessionInfo
@@ -46,10 +50,10 @@ func ScanAllUsageDetailed(home string) UsageScanReport {
 		go func(i int) {
 			defer wg.Done()
 			module := usageModules[i]
-			directory := agentStorePath(home, module)
-			result, err := module.usageScan(directory)
-			if err != nil && !isAbsentStore(directory, err) {
-				failures[i] = append(failures[i], AgentScanFailure{AgentID: module.id, AgentName: module.name, Directory: directory, Err: err})
+			stores := presentStores(agentStorePaths(home, module))
+			result, err := scanUsageStores(module, stores)
+			if err != nil {
+				failures[i] = append(failures[i], AgentScanFailure{AgentID: module.id, AgentName: module.name, Directory: strings.Join(stores, "; "), Err: err})
 			} else {
 				results[i] = result
 			}
@@ -101,6 +105,55 @@ func ScanAllUsageDetailed(home string) UsageScanReport {
 		}
 	}
 	return UsageScanReport{Scan: UsageScan{Records: records, Sessions: sessions.Values()}, Failures: joinAgentFailures(failures)}
+}
+
+// scanUsageStores runs a usage module over an agent's stores and merges the
+// results. Records concatenate in store order and sessions merge like session
+// scanning; records of a session that another store wins are dropped, so a
+// history copied between stores is counted once. A store that disappears
+// mid-scan is skipped like an absent one; any other read error names the store.
+func scanUsageStores(module agentDef, stores []string) (*usageModuleResult, error) {
+	if len(stores) == 0 {
+		return nil, nil
+	}
+	results := make([]*usageModuleResult, len(stores))
+	for i, store := range stores {
+		result, err := module.usageScan(store)
+		if err != nil {
+			if isAbsentStore(store, err) {
+				continue
+			}
+			return nil, fmt.Errorf("%s: %w", store, err)
+		}
+		results[i] = result
+	}
+	if len(stores) == 1 {
+		return results[0], nil
+	}
+	groups := make([][]SessionInfo, len(stores))
+	for i, result := range results {
+		if result != nil {
+			groups[i] = result.sessions
+		}
+	}
+	sessions, origins := mergeStoreSessions(groups)
+	winner := make(map[string]int, len(sessions))
+	for i, session := range sessions {
+		winner[session.ID] = origins[i]
+	}
+	out := &usageModuleResult{sessions: sessions, records: []UsageRecord{}}
+	for i, result := range results {
+		if result == nil {
+			continue
+		}
+		for _, record := range result.records {
+			if store, ok := winner[record.SessionID]; ok && store != i {
+				continue
+			}
+			out.records = append(out.records, record)
+		}
+	}
+	return out, nil
 }
 
 // ScanAllUsage preserves the original empty-on-error convenience API. Use

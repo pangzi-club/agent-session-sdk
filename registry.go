@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -15,14 +17,18 @@ import (
 // capability bits. canDelete is reported to consumers as canDeleteSessions;
 // deleting sessions is the consumer's job, this library only reads.
 type agentDef struct {
-	id             string
-	name           string
-	directory      string
-	scan           func(string) ([]SessionInfo, error)
-	loadTranscript func(SessionInfo) ([]Entry, error)
-	usageScan      func(string) (*usageModuleResult, error)
-	usageOrder     int
-	canDelete      bool
+	id        string
+	name      string
+	directory string
+	// extraDirectories are additional store roots scanned and merged into the
+	// same agent. Cindy's global and CN editions write to different userData
+	// directories, so one agent covers both histories.
+	extraDirectories []string
+	scan             func(string) ([]SessionInfo, error)
+	loadTranscript   func(SessionInfo) ([]Entry, error)
+	usageScan        func(string) (*usageModuleResult, error)
+	usageOrder       int
+	canDelete        bool
 	// signatureRoots and signatureFiles select subtrees and top-level file
 	// patterns to sign. When both are empty, sign the whole store.
 	signatureRoots []string
@@ -39,8 +45,9 @@ var agents = []agentDef{
 	{id: "opencode", name: "OpenCode", directory: ".local/share/opencode", scan: ScanOpenCode, loadTranscript: parseSessionDBTranscript, usageScan: scanOpenCodeUsage, usageOrder: 8},
 	{id: "zcode", name: "ZCode", directory: ".zcode", scan: ScanZcode, loadTranscript: parseSessionDBTranscript, usageScan: scanZcodeUsage, usageOrder: 3},
 	{id: "cindy", name: "Cindy", directory: cindyStoreDirectory(runtime.GOOS), scan: ScanCindy, loadTranscript: parseCindyTranscript, usageScan: scanCindyUsage, usageOrder: 7,
-		signatureRoots: []string{"owners", "pi-agent-home", "codex-home", "claude-home"},
-		signatureFiles: []string{"cindy-*.db", "cindy-*.db-wal"}},
+		extraDirectories: cindyStoreDirectories(runtime.GOOS)[1:],
+		signatureRoots:   []string{"owners", "pi-agent-home", "codex-home", "claude-home"},
+		signatureFiles:   []string{"cindy-*.db", "cindy-*.db-wal"}},
 	{id: "workbuddy", name: "WorkBuddy", directory: ".workbuddy", scan: ScanWorkbuddy, loadTranscript: parseWorkbuddyTranscript, usageScan: scanWorkbuddyUsage, usageOrder: 4},
 	{id: "pi", name: "Pi", directory: ".pi", scan: ScanPi, loadTranscript: parsePiTranscript, usageScan: scanPiUsage, usageOrder: 6},
 	{id: "dsh", name: "Deepseek Harness", directory: ".dsh", scan: ScanDsh, loadTranscript: parseDshTranscript, usageScan: scanDshUsage, usageOrder: 5},
@@ -120,10 +127,10 @@ func ScanSessionsDetailed(home string) SessionScanReport {
 				AgentName: def.name,
 				Sessions:  []SessionInfo{},
 			}
-			directory := agentStorePath(home, def)
-			sessions, err := def.scan(directory)
-			if err != nil && !isAbsentStore(directory, err) {
-				failures[i] = append(failures[i], AgentScanFailure{AgentID: def.id, AgentName: def.name, Directory: directory, Err: err})
+			stores := presentStores(agentStorePaths(home, def))
+			sessions, err := scanAgentStores(def, stores)
+			if err != nil {
+				failures[i] = append(failures[i], AgentScanFailure{AgentID: def.id, AgentName: def.name, Directory: strings.Join(stores, "; "), Err: err})
 			} else if sessions != nil {
 				result.Sessions = sessions
 			}
@@ -135,15 +142,134 @@ func ScanSessionsDetailed(home string) SessionScanReport {
 	return SessionScanReport{Results: results, Failures: joinAgentFailures(failures)}
 }
 
+// agentStorePath returns the primary store root of an agent under home.
 func agentStorePath(home string, def agentDef) string {
-	if def.id == "cindy" && runtime.GOOS == "windows" {
+	return agentStorePaths(home, def)[0]
+}
+
+// agentStorePaths lists every store root of an agent under home, primary
+// first. An agent with extraDirectories (Cindy) is scanned in all of them.
+func agentStorePaths(home string, def agentDef) []string {
+	relatives := append([]string{def.directory}, def.extraDirectories...)
+	paths := make([]string, len(relatives))
+	for i, relative := range relatives {
+		paths[i] = resolveAgentStore(home, def.id, relative)
+	}
+	return paths
+}
+
+// resolveAgentStore places one relative store directory under home. Cindy on
+// Windows follows a redirected APPDATA when it is absolute and the scan
+// targets the current user, matching Electron's appData resolution; each
+// edition keeps its own directory name under that root.
+func resolveAgentStore(home, agentID, relative string) string {
+	if agentID == "cindy" && runtime.GOOS == "windows" && strings.HasPrefix(filepath.ToSlash(relative), "AppData/Roaming/") {
 		if userHome, err := os.UserHomeDir(); err == nil && sameCindyWindowsPath(home, userHome) {
-			if store := cindyWindowsAppDataStore(); store != "" {
-				return store
+			if appData := cindyWindowsAppData(); appData != "" {
+				return filepath.Join(appData, filepath.Base(filepath.FromSlash(relative)))
 			}
 		}
 	}
-	return filepath.Join(home, def.directory)
+	return filepath.Join(home, relative)
+}
+
+// presentStores keeps the store roots that exist on disk. An agent with
+// several optional roots is simply not installed in the missing ones.
+func presentStores(paths []string) []string {
+	present := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if !storeRootAbsent(path) {
+			present = append(present, path)
+		}
+	}
+	return present
+}
+
+// scanAgentStores scans an agent's stores and merges the sessions into one
+// newest-first list. A store that disappears mid-scan is skipped like an
+// absent one; any other read error names the store that failed, so a broken
+// edition is not mistaken for a missing one.
+func scanAgentStores(def agentDef, stores []string) ([]SessionInfo, error) {
+	if len(stores) == 0 {
+		return []SessionInfo{}, nil
+	}
+	groups := make([][]SessionInfo, len(stores))
+	for i, store := range stores {
+		sessions, err := def.scan(store)
+		if err != nil {
+			if isAbsentStore(store, err) {
+				continue
+			}
+			return nil, fmt.Errorf("%s: %w", store, err)
+		}
+		groups[i] = sessions
+	}
+	if len(stores) == 1 {
+		if groups[0] == nil {
+			return []SessionInfo{}, nil
+		}
+		return groups[0], nil
+	}
+	sessions, _ := mergeStoreSessions(groups)
+	return sessions, nil
+}
+
+// mergeStoreSessions combines per-store session lists into one list ordered by
+// newest activity. A session id present in two stores is one session seen by
+// both editions (an account whose history was copied across), so it is kept
+// once from the store holding the newest copy. The second return value maps
+// each merged session to the index of the store it came from.
+func mergeStoreSessions(groups [][]SessionInfo) ([]SessionInfo, []int) {
+	type positioned struct {
+		session SessionInfo
+		store   int
+	}
+	position := map[string]int{}
+	merged := []positioned{}
+	for store, group := range groups {
+		for _, session := range group {
+			if at, ok := position[session.ID]; ok {
+				current := merged[at].session
+				if session.UpdatedAt > current.UpdatedAt ||
+					session.UpdatedAt == current.UpdatedAt && session.SizeBytes > current.SizeBytes {
+					merged[at] = positioned{session: session, store: store}
+				}
+				continue
+			}
+			position[session.ID] = len(merged)
+			merged = append(merged, positioned{session: session, store: store})
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		return merged[i].session.UpdatedAt > merged[j].session.UpdatedAt
+	})
+	sessions := make([]SessionInfo, len(merged))
+	origins := make([]int, len(merged))
+	for i, entry := range merged {
+		sessions[i] = entry.session
+		origins[i] = entry.store
+	}
+	return sessions, origins
+}
+
+// agentStoresSignature hashes every store root of an agent into one signature.
+// A single-root agent keeps its plain store signature; a multi-store agent
+// folds each root in, so a change in either of Cindy's editions invalidates
+// the agent's indexed rows. An absent root hashes as missing, so a store that
+// appears later is noticed as well.
+func agentStoresSignature(def agentDef, roots []string) (string, error) {
+	if len(roots) == 1 {
+		return agentStoreSignatureFor(def, roots[0])
+	}
+	hasher := sha256.New()
+	for _, root := range roots {
+		signature, err := agentStoreSignatureFor(def, root)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(hasher, "%s\x00%s\n", root, signature)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 // agentStoreSignatureFor hashes the file tree the index uses to decide

@@ -9,7 +9,7 @@ its account boundary.
 |---|---|
 | Agent id | `cindy` |
 | Display name | Cindy |
-| Store directory | `~/Library/Application Support/CindyGlobal` (macOS), `%APPDATA%\CindyGlobal` (Windows), `~/.config/CindyGlobal` (Linux) |
+| Store directory | One per edition, all scanned and merged: `~/Library/Application Support/Cindy` (CN build, `com.xd.cindycn`) and `~/Library/Application Support/CindyGlobal` (global build) on macOS; `%APPDATA%\Cindy` / `%APPDATA%\CindyGlobal` on Windows; `~/.config/Cindy` / `~/.config/CindyGlobal` on Linux |
 | Session scanner | `ScanCindy` (`cindy.go`) |
 | Transcript loader | `parseCindyTranscript` (`transcript.go`) |
 | Usage module | `scanCindyUsage` (`usage_cindy.go`) |
@@ -23,8 +23,10 @@ bot files, memories and dialogue workspaces, not the transcript directory.
 ## On-disk layout
 
 ```
-~/Library/Application Support/CindyGlobal/    # macOS; %APPDATA%\CindyGlobal on
-                                                # Windows, ~/.config/CindyGlobal on Linux
+~/Library/Application Support/Cindy/         # CN build (com.xd.cindycn); the global
+~/Library/Application Support/CindyGlobal/   # build uses CindyGlobal instead. Windows:
+                                                # %APPDATA%\Cindy / %APPDATA%\CindyGlobal,
+                                                # Linux: ~/.config/Cindy / ~/.config/CindyGlobal
   cindy-<dataOwnerId>.db                    # active profile's session metadata
   owners/<ownerKey>/                        # account-scoped workspace namespace
   pi-agent-home/sessions/*.jsonl            # legacy Pi transcript and usage
@@ -44,6 +46,30 @@ renamed `cindy-<id>.db.bak.<timestamp>` no longer matches.
 Legacy rows store POSIX transcript paths (`/Users/...`). On Windows those fail
 `filepath.IsAbs` yet are still paths, so a leading `/` counts as absolute when
 distinguishing a stored transcript path from an engine-native session id.
+
+## Editions and store merging
+
+Cindy ships as a global build and a CN build (`com.xd.cindycn`). They are
+separate Electron apps with separate `userData` directories: the global build
+names its store `CindyGlobal`, the CN build keeps the default app name
+`Cindy`. The registry lists both under the single `cindy` agent
+(`directory` plus `extraDirectories`), and every scan path — sessions, usage
+and the session index — runs over each store that exists on disk:
+
+- sessions from all stores are merged newest-first;
+- a session id present in two stores is one session seen by both editions (an
+  account whose history was copied across), kept once from the store holding
+  the newest copy (`mergeStoreSessions` in `registry.go`);
+- usage records follow the winning copy, so a copied history is not counted
+  twice;
+- the index signature folds every store, so a change in either invalidates the
+  agent's rows;
+- a store that does not exist is skipped; a store that exists but cannot be
+  read is reported as a failure naming that store.
+
+Each store still picks its own active profile (`cindy-*.db` plus
+`owners/`), so the account boundary described below applies per edition and
+never merges profiles across stores.
 
 ## Session scanning
 
@@ -135,13 +161,15 @@ up the new references.
 ## Quirks
 
 - Multiple `cindy-*.db` files can coexist after account switches. The SDK uses
-  database/WAL activity to identify the recently active profile; it does not
-  merge profiles. Backup files (`cindy-<id>.db.bak.*`) are ignored.
+  database/WAL activity to identify the recently active profile in each store;
+  it does not merge profiles within a store. Backup files
+  (`cindy-<id>.db.bak.*`) are ignored.
 - For the current Windows user, session, usage and index scans use
-  `%APPDATA%\CindyGlobal` when `APPDATA` is absolute. If it is unset or relative,
-  or the caller targets a different home, they use
-  `<home>\AppData\Roaming\CindyGlobal`. A redirected `APPDATA` does not move
-  the shared Claude store out of the user's home.
+  `%APPDATA%\Cindy` and `%APPDATA%\CindyGlobal` when `APPDATA` is absolute. If
+  it is unset or relative, or the caller targets a different home, they use
+  `<home>\AppData\Roaming\Cindy` and `<home>\AppData\Roaming\CindyGlobal`. A
+  redirected `APPDATA` does not move the shared Claude store out of the user's
+  home.
 - A session with no transcript file and no mirrored messages was created
   but never messaged; it is marked `Blank` so consumers can show an empty
   chat instead of a read error.

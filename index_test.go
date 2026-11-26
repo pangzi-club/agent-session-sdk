@@ -5,10 +5,58 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// The index signs every Cindy store, so a session that only exists in the CN
+// edition's store (not the primary global one) is indexed, and a later change
+// in the other store still invalidates the signature.
+func TestSessionIndexCoversEveryCindyStore(t *testing.T) {
+	home := t.TempDir()
+	directories := cindyStoreDirectories(runtime.GOOS)
+	globalStore := filepath.Join(home, filepath.FromSlash(directories[0]))
+	cnStore := filepath.Join(home, filepath.FromSlash(directories[1]))
+	index, err := OpenSessionIndex(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	writeCindyStore(t, cnStore, "cn-owner", []string{
+		`INSERT INTO sessions VALUES ('cn-session', 'CN session', '/tmp/project', 'active', NULL, 1, 4000, 'cc', NULL)`,
+	})
+	if stats, err := index.Refresh("cindy"); err != nil || stats.Scanned != 1 {
+		t.Fatalf("refresh stats = %+v, err = %v, want the CN store scanned", stats, err)
+	}
+	if _, err := index.Get("cindy", "cn-session"); err != nil {
+		t.Fatalf("CN store session not indexed: %v", err)
+	}
+	if stats, err := index.Refresh("cindy"); err != nil || stats.Skipped != 1 {
+		t.Fatalf("unchanged refresh stats = %+v, err = %v", stats, err)
+	}
+
+	writeCindyStore(t, globalStore, "global-owner", []string{
+		`INSERT INTO sessions VALUES ('global-session', 'Global session', '/tmp/project', 'active', NULL, 1, 2000, 'cc', NULL)`,
+	})
+	if stats, err := index.Refresh("cindy"); err != nil || stats.Scanned != 1 {
+		t.Fatalf("refresh stats = %+v, err = %v, want the new global store to invalidate the signature", stats, err)
+	}
+	results, err := index.List(SessionIndexQuery{AgentIDs: []string{"cindy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := findResult(t, results, "cindy").Sessions
+	ids := []string{}
+	for _, session := range sessions {
+		ids = append(ids, session.ID)
+	}
+	if !slices.Equal(ids, []string{"cn-session", "global-session"}) {
+		t.Fatalf("indexed Cindy sessions = %v, want both stores newest-first", ids)
+	}
+}
 
 func TestSessionIndexIncrementalSearchAndGet(t *testing.T) {
 	home := t.TempDir()

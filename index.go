@@ -111,6 +111,7 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 
 	type scanResult struct {
 		def          agentDef
+		stores       []string
 		storeRoot    string
 		before       string
 		after        string
@@ -127,9 +128,9 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 	// released by the deferred unlock).
 	var abortErr error
 	for i, def := range selected {
-		storeRoot := agentStorePath(index.home, def)
-		result := scanResult{def: def, storeRoot: storeRoot}
-		result.before, result.signatureErr = agentStoreSignatureFor(def, storeRoot)
+		stores := agentStorePaths(index.home, def)
+		result := scanResult{def: def, stores: stores, storeRoot: strings.Join(stores, "; ")}
+		result.before, result.signatureErr = agentStoresSignature(def, stores)
 		results[i] = result
 		if result.signatureErr != nil {
 			continue
@@ -144,7 +145,7 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 			stats.Skipped++
 			continue
 		}
-		if storeRootAbsent(storeRoot) {
+		if len(presentStores(stores)) == 0 {
 			results[i].missingStore = true
 			results[i].after = result.before
 			continue
@@ -152,8 +153,8 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 		wg.Add(1)
 		go func(i int, result scanResult) {
 			defer wg.Done()
-			result.sessions, result.scanErr = result.def.scan(result.storeRoot)
-			result.after, result.signatureErr = agentStoreSignatureFor(result.def, result.storeRoot)
+			result.sessions, result.scanErr = scanAgentStores(result.def, presentStores(result.stores))
+			result.after, result.signatureErr = agentStoresSignature(result.def, result.stores)
 			results[i] = result
 		}(i, result)
 	}

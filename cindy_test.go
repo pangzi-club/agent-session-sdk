@@ -2,26 +2,38 @@ package agentsession
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// The store directory follows Electron's appData convention per platform;
-// Windows is where the previous macOS-only path made Cindy invisible.
+// The store directories follow Electron's appData convention per platform and
+// cover every Cindy edition: the global build names its userData directory
+// CindyGlobal, while the CN build keeps the app name Cindy. Windows is where
+// the previous macOS-only path made Cindy invisible.
 func TestCindyStoreDirectory(t *testing.T) {
-	if got := cindyStoreDirectory("windows"); got != `AppData/Roaming/CindyGlobal` {
-		t.Fatalf("windows store dir = %q", got)
+	want := map[string][]string{
+		"windows": {`AppData/Roaming/CindyGlobal`, `AppData/Roaming/Cindy`},
+		"linux":   {`.config/CindyGlobal`, `.config/Cindy`},
+		"darwin":  {`Library/Application Support/CindyGlobal`, `Library/Application Support/Cindy`},
 	}
-	if got := cindyStoreDirectory("linux"); got != `.config/CindyGlobal` {
-		t.Fatalf("linux store dir = %q", got)
+	for goos, directories := range want {
+		if got := cindyStoreDirectories(goos); !slices.Equal(got, directories) {
+			t.Fatalf("%s store dirs = %q, want %q", goos, got, directories)
+		}
+		if got := cindyStoreDirectory(goos); got != directories[0] {
+			t.Fatalf("%s primary store dir = %q, want %q", goos, got, directories[0])
+		}
 	}
-	if got := cindyStoreDirectory("darwin"); got != `Library/Application Support/CindyGlobal` {
-		t.Fatalf("darwin store dir = %q", got)
+	def := agentDefByID("cindy")
+	if cindyStoreDirectory(runtime.GOOS) != def.directory {
+		t.Fatalf("registry cindy directory %q does not match cindyStoreDirectory", def.directory)
 	}
-	if cindyStoreDirectory(runtime.GOOS) != agents[6].directory {
-		t.Fatalf("registry cindy directory %q does not match cindyStoreDirectory", agents[6].directory)
+	if extras := def.extraDirectories; !slices.Equal(extras, cindyStoreDirectories(runtime.GOOS)[1:]) {
+		t.Fatalf("registry cindy extra directories %q do not match cindyStoreDirectories", extras)
 	}
 }
 
@@ -336,5 +348,111 @@ func TestScanCindy(t *testing.T) {
 				t.Fatalf("indexed transcript = %+v, %v; want %d entries starting with %q", entries, err, fixture.entryLen, fixture.first)
 			}
 		})
+	}
+}
+
+// writeCindyStore creates a minimal Cindy store: a profile database holding
+// the given session rows and the owner directory that proves its namespace.
+func writeCindyStore(t *testing.T, store, dataOwnerID string, sessions []string) string {
+	t.Helper()
+	database := filepath.Join(store, "cindy-"+dataOwnerID+".db")
+	writeFile(t, filepath.Join(store, "owners", cindyOwnerDirName(dataOwnerID), "boundary"), "owner")
+	db, err := sql.Open("sqlite", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	statements := append([]string{
+		`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_dir TEXT, status TEXT, hidden_at INTEGER, created_at INTEGER, updated_at INTEGER, agent_kind TEXT, sdk_session_id TEXT)`,
+	}, sessions...)
+	for _, statement := range statements {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return database
+}
+
+// The global and CN editions keep separate stores. Both are scanned and merged
+// newest-first; a session id present in both is one history seen by two
+// editions, and the newest copy wins. Engine transcripts resolve inside the
+// store that owns the session.
+func TestScanCindyMergesEveryEditionStore(t *testing.T) {
+	home := t.TempDir()
+	directories := cindyStoreDirectories(runtime.GOOS)
+	globalStore := filepath.Join(home, filepath.FromSlash(directories[0]))
+	cnStore := filepath.Join(home, filepath.FromSlash(directories[1]))
+
+	writeCindyStore(t, globalStore, "global-owner", []string{
+		`INSERT INTO sessions VALUES ('shared', 'Stale copy', '/tmp/project', 'active', NULL, 1, 1000, 'cc', NULL)`,
+		`INSERT INTO sessions VALUES ('global-only', 'Global only', '/tmp/project', 'active', NULL, 1, 2000, 'cc', NULL)`,
+	})
+	rollout := filepath.Join(cnStore, "codex-home", "sessions", "2026", "11", "26", "rollout-2026-11-26T20-05-40-01a217bf.jsonl")
+	writeFile(t, rollout, "{}\n")
+	writeCindyStore(t, cnStore, "cn-owner", []string{
+		`INSERT INTO sessions VALUES ('shared', 'Live copy', '/tmp/project', 'active', NULL, 1, 3000, 'cc', NULL)`,
+		`INSERT INTO sessions VALUES ('cn-codex', 'CN codex', '/tmp/project', 'active', NULL, 1, 4000, 'codex', '01a217bf')`,
+	})
+
+	sessions := findResult(t, ScanSessions(home), "cindy").Sessions
+	if len(sessions) != 3 {
+		t.Fatalf("%d sessions, want 3 merged across both stores: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "cn-codex" || sessions[0].FilePath == nil || *sessions[0].FilePath != rollout {
+		t.Fatalf("newest session = %+v, want the codex rollout resolved inside the CN store", sessions[0])
+	}
+	if sessions[1].ID != "shared" || sessions[1].Title == nil || *sessions[1].Title != "Live copy" {
+		t.Fatalf("shared session = %+v, want the newer copy from the CN store", sessions[1])
+	}
+	if sessions[2].ID != "global-only" {
+		t.Fatalf("third session = %+v, want the global-only session", sessions[2])
+	}
+}
+
+// Usage aggregates every Cindy store, and a session present in two stores is
+// counted once from the store holding the newest copy.
+func TestScanAllUsageMergesCindyStores(t *testing.T) {
+	home := t.TempDir()
+	directories := cindyStoreDirectories(runtime.GOOS)
+	globalStore := filepath.Join(home, filepath.FromSlash(directories[0]))
+	cnStore := filepath.Join(home, filepath.FromSlash(directories[1]))
+	project := filepath.Join(home, ".claude", "projects", cindyClaudeProjectKey("/tmp/project"))
+	claudeFixture := func(id string, inputTokens int) {
+		writeFile(t, filepath.Join(project, id+".jsonl"), fmt.Sprintf(
+			`{"type":"assistant","timestamp":"2026-11-14T03:00:01.000Z","sessionId":%q,"message":{"role":"assistant","model":"test","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":%d,"output_tokens":20}}}`+"\n", id, inputTokens))
+	}
+	claudeFixture("claude-shared", 100)
+	claudeFixture("claude-global", 10)
+	claudeFixture("claude-cn", 20)
+	writeCindyStore(t, globalStore, "global-owner", []string{
+		`INSERT INTO sessions VALUES ('shared', 'Stale copy', '/tmp/project', 'active', NULL, 1, 1000, 'cc', 'claude-shared')`,
+		`INSERT INTO sessions VALUES ('global-only', 'Global only', '/tmp/project', 'active', NULL, 1, 2000, 'cc', 'claude-global')`,
+	})
+	writeCindyStore(t, cnStore, "cn-owner", []string{
+		`INSERT INTO sessions VALUES ('shared', 'Live copy', '/tmp/project', 'active', NULL, 1, 3000, 'cc', 'claude-shared')`,
+		`INSERT INTO sessions VALUES ('cn-only', 'CN only', '/tmp/project', 'active', NULL, 1, 4000, 'cc', 'claude-cn')`,
+	})
+
+	report := ScanAllUsageDetailed(home)
+	if len(report.Failures) != 0 {
+		t.Fatalf("usage scan failed: %v", report.Failures)
+	}
+	inputs := map[string]float64{}
+	for _, record := range report.Scan.Records {
+		if record.AgentID == "cindy" {
+			inputs[record.SessionID] += record.InputTokens
+		}
+	}
+	if len(inputs) != 3 || inputs["shared"] != 100 || inputs["global-only"] != 10 || inputs["cn-only"] != 20 {
+		t.Fatalf("cindy input tokens by session = %v, want each session counted once", inputs)
+	}
+	ids := []string{}
+	for _, session := range report.Scan.Sessions {
+		if session.AgentID == "cindy" {
+			ids = append(ids, session.ID)
+		}
+	}
+	if !slices.Equal(ids, []string{"cn-only", "shared", "global-only"}) {
+		t.Fatalf("cindy usage sessions = %v, want the three merged sessions newest-first", ids)
 	}
 }

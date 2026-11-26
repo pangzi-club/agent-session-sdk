@@ -1,11 +1,17 @@
 package agentsession
 
 // cindy.go reads Cindy's local profile database and its Pi, Codex or Claude Code
-// session transcripts. Sessions are stored in <CindyGlobal>/cindy-<dataOwnerId>.db,
+// session transcripts. Sessions are stored in <store>/cindy-<dataOwnerId>.db,
 // while visible turns live in the transcript file recorded by sdk_session_id.
 // The owner directory is keyed by the first 20 hex characters of
 // SHA-256(dataOwnerId), so selecting the newest profile database and its
 // matching owner directory preserves Cindy's account boundary.
+//
+// Cindy ships in two editions with separate Electron userData directories: the
+// global build namespaces itself as CindyGlobal, while the CN build
+// (com.xd.cindycn) keeps Electron's default, the app name Cindy. The registry
+// scans both stores and merges their sessions, so switching editions or
+// keeping both installed never hides either history.
 
 import (
 	"crypto/sha256"
@@ -19,21 +25,42 @@ import (
 	"time"
 )
 
-// cindyStoreDirectory returns the default store directory relative to home.
-func cindyStoreDirectory(goos string) string {
-	switch goos {
-	case "windows":
-		return `AppData/Roaming/CindyGlobal`
-	case "linux":
-		return `.config/CindyGlobal`
-	default:
-		return `Library/Application Support/CindyGlobal`
-	}
+// cindyStoreNames lists the userData directory names of the Cindy editions in
+// scan order. The global build is the original store; the CN build uses the
+// plain app name.
+func cindyStoreNames() []string {
+	return []string{"CindyGlobal", "Cindy"}
 }
 
-func cindyWindowsAppDataStore() string {
+// cindyStoreDirectories returns every store directory relative to home, one
+// per edition, following Electron's appData convention for the platform.
+func cindyStoreDirectories(goos string) []string {
+	var root string
+	switch goos {
+	case "windows":
+		root = `AppData/Roaming`
+	case "linux":
+		root = `.config`
+	default:
+		root = `Library/Application Support`
+	}
+	directories := make([]string, 0, len(cindyStoreNames()))
+	for _, name := range cindyStoreNames() {
+		directories = append(directories, root+"/"+name)
+	}
+	return directories
+}
+
+// cindyStoreDirectory returns the primary store directory relative to home.
+func cindyStoreDirectory(goos string) string {
+	return cindyStoreDirectories(goos)[0]
+}
+
+// cindyWindowsAppData returns the redirected APPDATA root when it is absolute.
+// Every edition's store then lives directly under it.
+func cindyWindowsAppData() string {
 	if appData := os.Getenv("APPDATA"); filepath.IsAbs(appData) {
-		return filepath.Join(appData, "CindyGlobal")
+		return appData
 	}
 	return ""
 }
@@ -45,9 +72,13 @@ func sameCindyWindowsPath(path, absolutePath string) bool {
 
 func cindyHomeForStore(agentDir string) string {
 	if runtime.GOOS == "windows" {
-		if store := cindyWindowsAppDataStore(); store != "" && sameCindyWindowsPath(agentDir, store) {
-			if home, err := os.UserHomeDir(); err == nil {
-				return home
+		if appData := cindyWindowsAppData(); appData != "" {
+			for _, name := range cindyStoreNames() {
+				if sameCindyWindowsPath(agentDir, filepath.Join(appData, name)) {
+					if home, err := os.UserHomeDir(); err == nil {
+						return home
+					}
+				}
 			}
 		}
 	}

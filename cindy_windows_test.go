@@ -3,6 +3,7 @@ package agentsession
 import (
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -71,6 +72,10 @@ func TestCindyWindowsAppData(t *testing.T) {
 	altHome := t.TempDir()
 	if sessions := findResult(t, ScanSessions(altHome), "cindy").Sessions; len(sessions) != 0 {
 		t.Fatalf("alternate home picked up the current user's Cindy sessions: %+v", sessions)
+	}
+	if got, want := agentStorePaths(home, agentDefByID("cindy")),
+		[]string{filepath.Join(appData, "CindyGlobal"), filepath.Join(appData, "Cindy")}; !slices.Equal(got, want) {
+		t.Fatalf("Cindy redirected paths = %q, want %q", got, want)
 	}
 
 	t.Setenv("APPDATA", "")
