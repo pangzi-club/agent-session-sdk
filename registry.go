@@ -33,12 +33,18 @@ type agentDef struct {
 	// patterns to sign. When both are empty, sign the whole store.
 	signatureRoots []string
 	signatureFiles []string
+	// indexSignatureExtra folds data from outside the agent's stores into its
+	// index signature. Claude's rows depend on the sessions Cindy's Claude
+	// engine claims inside ~/.claude, and a claim can change without a change
+	// under ~/.claude itself.
+	indexSignatureExtra func(home string) string
 }
 
 // agents is in display order, matching agent-view's AGENTS array. Agents that
 // are only detected but never scanned (qwen) are not listed.
 var agents = []agentDef{
-	{id: "claude", name: "Claude Code", directory: ".claude", scan: ScanClaude, loadTranscript: parseClaudeTranscript, usageScan: scanClaudeUsage, usageOrder: 1, canDelete: true},
+	{id: "claude", name: "Claude Code", directory: ".claude", scan: ScanClaude, loadTranscript: parseClaudeTranscript, usageScan: scanClaudeUsage, usageOrder: 1, canDelete: true,
+		indexSignatureExtra: cindyClaudeClaimsSignature},
 	{id: "codex", name: "Codex", directory: ".codex", scan: ScanCodex, loadTranscript: parseCodexTranscript, usageScan: scanCodexUsage, usageOrder: 2, canDelete: true},
 	{id: "gemini", name: "Gemini CLI", directory: ".gemini", scan: ScanGemini, loadTranscript: parseGeminiTranscript},
 	{id: "cursor", name: "Cursor", directory: ".cursor", scan: ScanCursor, loadTranscript: parseCursorTranscript},
@@ -256,9 +262,10 @@ func mergeStoreSessions(groups [][]SessionInfo) ([]SessionInfo, []int) {
 // A single-root agent keeps its plain store signature; a multi-store agent
 // folds each root in, so a change in either of Cindy's editions invalidates
 // the agent's indexed rows. An absent root hashes as missing, so a store that
-// appears later is noticed as well.
-func agentStoresSignature(def agentDef, roots []string) (string, error) {
-	if len(roots) == 1 {
+// appears later is noticed as well. An agent with indexSignatureExtra folds
+// that in under home, so its rows are rebuilt when the outside data changes.
+func agentStoresSignature(home string, def agentDef, roots []string) (string, error) {
+	if len(roots) == 1 && def.indexSignatureExtra == nil {
 		return agentStoreSignatureFor(def, roots[0])
 	}
 	hasher := sha256.New()
@@ -268,6 +275,9 @@ func agentStoresSignature(def agentDef, roots []string) (string, error) {
 			return "", err
 		}
 		fmt.Fprintf(hasher, "%s\x00%s\n", root, signature)
+	}
+	if def.indexSignatureExtra != nil {
+		fmt.Fprintf(hasher, "extra\x00%s\n", def.indexSignatureExtra(home))
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }

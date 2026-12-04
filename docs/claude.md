@@ -21,6 +21,7 @@ source map.
 | Usage module | `scanClaudeUsage` (`usage_claude.go`) |
 | Billing | Token-metered against model rates; no credit accounting (`credits` omitted) |
 | Store format | JSONL transcript per session, plus an optional `sessions-index.json` |
+| Shared with | Cindy's Claude engine ([cindy.md](cindy.md)): sessions a Cindy profile claims are skipped |
 
 ## On-disk layout
 
@@ -49,6 +50,11 @@ source map.
 - Dot-prefixed project directories are skipped (`ListDirsE`). A missing
   `projects/` directory is an empty store; any other listing error fails the
   whole `claude` scan and is reported per agent by `ScanSessionsDetailed`.
+- **Cindy writes here too.** Cindy's Claude engine stores its transcripts in
+  the same `~/.claude/projects` tree and records the native session id as the
+  `sdk_session_id` of a `cc` row in its profile database. Those sessions
+  belong to `cindy`: every Claude reader here skips the ids Cindy claims, so
+  the transcript is listed and counted once, under Cindy.
 
 ## Record format (JSONL)
 
@@ -112,6 +118,7 @@ file-work budget). Per directory there are two paths.
 Read the file, parse the root object, take its `entries` array. For each entry:
 
 - Skip it if `fullPath` contains `/memory/`.
+- Skip it if its id is claimed by Cindy (see Cindy's claims below).
 - `workspace` = `projectPath`, else the decoded directory name; skip if empty.
 - `id` = `sessionId`, else `basename(fullPath)` minus `.jsonl`.
 - `createdAt` = `created` ?? `fileMtime` ?? `0`.
@@ -127,9 +134,9 @@ never opened.
 ### Fallback: streaming scan
 
 When there is no usable index, list `*.jsonl` in the directory (non-recursive)
-and scan up to `FileConcurrency` (16) at once via `scanClaudeFile`
-(`claude.go:138`). Each file is streamed, never fully read, bounded by
-`ScanMaxBytes` (32 MiB):
+and drop the files whose name (minus `.jsonl`) is claimed by Cindy. Scan the
+rest, up to `FileConcurrency` (16) at a time, via `scanClaudeFile`.
+Each file is streamed, never fully read, bounded by `ScanMaxBytes` (32 MiB):
 
 1. **Metadata pass** — find the first `type == "user"` line carrying a non-empty
    `cwd`; capture `cwd` and `createdAt = AsEpochMs(timestamp)`. No such line →
@@ -142,6 +149,20 @@ and scan up to `FileConcurrency` (16) at once via `scanClaudeFile`
    `id` = file name minus `.jsonl`; `sizeBytes` = file size; `filePath` = file.
 
 A file that vanishes between listing and `stat` is skipped, not fatal.
+
+### Cindy's claims (`cindyClaudeSessionClaims`, `cindy.go`)
+
+`ScanClaude` reads every Cindy profile database under the same home — both
+editions, every `cindy-<dataOwnerId>.db`, not just the active profile — and
+collects the `sdk_session_id` of each `cc` row. Hidden rows claim their
+transcript too (a session Cindy hides must not resurface under Claude Code);
+a legacy row that stores a transcript path is read as Pi by the Cindy scanner
+and claims nothing. A database that cannot be read contributes no claims
+rather than failing the Claude scan, so its sessions are listed here until it
+is readable again. The usage module shares the same claims, and the session
+index folds their hash into Claude's store signature
+(`cindyClaudeClaimsSignature`), so Claude's rows are rebuilt when a claim
+changes without a change under `~/.claude` itself.
 
 ### Title normalization (`ToTitle`, `shared.go:211`)
 
@@ -207,8 +228,10 @@ from `input` / `arguments` / `args` (or a JSON-string `arguments`). The card:
 
 ## Usage extraction → `UsageRecord[]`
 
-`scanClaudeUsage` (`usage_claude.go:14`) reuses `ScanClaude` for the session list,
-then streams every `*.jsonl` under each project directory line by line
+`scanClaudeUsage` (`usage_claude.go:14`) reuses the session scan
+(`scanClaudeStore`) for the session list, then streams every `*.jsonl` under
+each project directory line by line —
+skipping the files Cindy claims, exactly like the session scan —
 (`WalkJSONLFile` — malformed lines are skipped, one record is capped at 32 MiB,
 open/read failures fail the module). Per line, in order:
 
@@ -273,6 +296,9 @@ to `ToolCallsByName`.
 
 - **Index wins outright.** A non-empty `sessions-index.json` means the JSONL
   files are never opened for scanning; stale index data is trusted as-is.
+- **Cindy claims win.** A transcript that any Cindy profile names is never a
+  Claude Code session, on either scan path or in usage; the fast path skips
+  it by id without opening the file.
 - **`/memory/` entries are filtered** out of the index.
 - **Two-pass fallback scan.** Workspace comes from the first `cwd`-bearing user
   line; the title comes from a separate pass that skips injected echoes.
@@ -291,7 +317,8 @@ to `ToolCallsByName`.
 | Topic | Location |
 |---|---|
 | Registry entry | `registry.go:22` |
-| Session scan (index + fallback) | `claude.go` (`ScanClaude`, `scanClaudeProjectsDir`, `claudeProjectSessions`, `scanClaudeFile`) |
+| Session scan (index + fallback) | `claude.go` (`ScanClaude`, `scanClaudeStore`, `scanClaudeProjectsDir`, `claudeProjectSessions`, `scanClaudeFile`) |
+| Cindy's claims over the shared store | `cindy.go` (`cindyClaudeSessionClaims`, `cindyClaudeClaimsSignature`), `registry.go` (`indexSignatureExtra`) |
 | Transcript loader | `transcript_claude.go` (`parseClaudeTranscript`) |
 | Content → entries, tool cards, cleaning | `transcript.go` (`entriesFromContent`, `toolCall`, `cleanUserText`) |
 | Usage extraction | `usage_claude.go` (`scanClaudeUsage`, `scanClaudeUsageRecords`, `claudeIsUserPrompt`) |

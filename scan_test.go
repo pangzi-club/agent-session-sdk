@@ -29,6 +29,15 @@ func findResult(t *testing.T, results []SessionScanResult, agentID string) Sessi
 	return SessionScanResult{}
 }
 
+// sessionIDs lists the ids of a scan result in scan order.
+func sessionIDs(sessions []SessionInfo) []string {
+	ids := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		ids = append(ids, session.ID)
+	}
+	return ids
+}
+
 // Claude's JSONL fallback: cwd and timestamp come from the first user line.
 func TestScanClaude(t *testing.T) {
 	home := t.TempDir()

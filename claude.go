@@ -2,7 +2,8 @@ package agentsession
 
 // claude.go aligns with src/main/agents/claude.ts:
 // ~/.claude/projects/<encoded path>/, preferring the sessions-index.json fast
-// path and falling back to a two-pass streaming scan per JSONL when there is no index.
+// path and falling back to a two-pass streaming scan per JSONL when there is no
+// index. Sessions Cindy's Claude engine claims are skipped on both paths.
 
 import (
 	"encoding/json"
@@ -31,12 +32,36 @@ func storeEntryExists(root string, path string) bool {
 	return false
 }
 
-// ScanClaude aligns with scanClaude.
+// ScanClaude aligns with scanClaude. Cindy's Claude engine writes into the
+// same ~/.claude store, so every session Cindy's profiles claim is skipped
+// here and listed under Cindy alone.
 func ScanClaude(agentDir string) ([]SessionInfo, error) {
-	return scanClaudeProjectsDir(filepath.Join(agentDir, "projects"))
+	return scanClaudeStore(agentDir, cindyClaudeSessionClaims(claudeHomeForStore(agentDir)))
 }
 
-func scanClaudeProjectsDir(projectsDir string) ([]SessionInfo, error) {
+// scanClaudeStore scans one Claude store while skipping the claimed session
+// ids. The usage module shares it so both readers exclude the same files.
+func scanClaudeStore(agentDir string, claims map[string]bool) ([]SessionInfo, error) {
+	return scanClaudeProjectsDir(filepath.Join(agentDir, "projects"), claims)
+}
+
+// claudeHomeForStore returns the home directory the registry places the
+// Claude store under (~/.claude), which is where Cindy keeps its own stores
+// as well. A store scanned from anywhere else simply has no Cindy claims.
+func claudeHomeForStore(agentDir string) string {
+	return filepath.Dir(agentDir)
+}
+
+// claudeSessionID returns the native session id a Claude transcript encodes:
+// its file name without the .jsonl suffix. Cindy records the same id as the
+// sdk_session_id of its Claude sessions.
+func claudeSessionID(file string) string {
+	return strings.TrimSuffix(filepath.Base(file), ".jsonl")
+}
+
+// scanClaudeProjectsDir lists every project and skips the sessions named in
+// claims on both the index fast path and the JSONL fallback.
+func scanClaudeProjectsDir(projectsDir string, claims map[string]bool) ([]SessionInfo, error) {
 	projectDirs, err := ListDirsE(projectsDir)
 	if errors.Is(err, os.ErrNotExist) && !storeEntryExists(filepath.Dir(projectsDir), projectsDir) {
 		return []SessionInfo{}, nil
@@ -49,12 +74,16 @@ func scanClaudeProjectsDir(projectsDir string) ([]SessionInfo, error) {
 	out := []SessionInfo{}
 	var files []string
 	for _, dir := range projectDirs {
-		indexed, projectFiles, err := claudeProjectSessions(dir)
+		indexed, projectFiles, err := claudeProjectSessions(dir, claims)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, indexed...)
-		files = append(files, projectFiles...)
+		for _, file := range projectFiles {
+			if !claims[claudeSessionID(file)] {
+				files = append(files, file)
+			}
+		}
 	}
 	results, err := MapLimit(files, FileConcurrency, scanClaudeFile)
 	if err != nil {
@@ -70,8 +99,8 @@ func scanClaudeProjectsDir(projectsDir string) ([]SessionInfo, error) {
 
 // claudeProjectSessions returns the sessions-index.json fast path for one
 // project directory, plus the JSONL files that need a streaming scan when the
-// index is missing or empty.
-func claudeProjectSessions(projectDir string) ([]SessionInfo, []string, error) {
+// index is missing or empty. Entries and files named in claims are left out.
+func claudeProjectSessions(projectDir string, claims map[string]bool) ([]SessionInfo, []string, error) {
 	if raw, err := os.ReadFile(filepath.Join(projectDir, "sessions-index.json")); err == nil {
 		var root any
 		if json.Unmarshal(raw, &root) == nil {
@@ -126,7 +155,10 @@ func claudeProjectSessions(projectDir string) ([]SessionInfo, []string, error) {
 						}
 					}
 					if id == "" && fullPath != nil {
-						id = strings.TrimSuffix(filepath.Base(*fullPath), ".jsonl")
+						id = claudeSessionID(*fullPath)
+					}
+					if claims[id] {
+						continue
 					}
 					size := 0.0
 					if fullPath != nil && *fullPath != "" {
@@ -211,7 +243,7 @@ func scanClaudeFile(file string) (*SessionInfo, error) {
 		createdAt = *meta.createdAt
 	}
 	return &SessionInfo{
-		ID:        strings.TrimSuffix(filepath.Base(file), ".jsonl"),
+		ID:        claudeSessionID(file),
 		Workspace: meta.cwd,
 		Title:     title,
 		CreatedAt: createdAt,

@@ -24,7 +24,10 @@ index and the CLI at `cmd/agent-session-sdk`.
 16 scanned agents, in registry order: claude, codex, gemini, cursor, opencode,
 zcode, cindy, workbuddy, pi, dsh, grok, qoder, qoder-cn, kimi, kimi-code, hermes. qwen is detected by
 consumers but not scanned. Session deletion stays in the consumer; the library
-only reports `canDeleteSessions`.
+only reports `canDeleteSessions`. Cindy's Claude engine writes into Claude
+Code's own `~/.claude` store; sessions a Cindy profile claims are skipped by
+the `claude` scanners (sessions, usage and the index alike) and reported under
+`cindy` only, so no transcript is listed or counted twice.
 
 ## Install
 

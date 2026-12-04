@@ -2,12 +2,15 @@ package agentsession
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The store directories follow Electron's appData convention per platform and
@@ -454,5 +457,124 @@ func TestScanAllUsageMergesCindyStores(t *testing.T) {
 	}
 	if !slices.Equal(ids, []string{"cn-only", "shared", "global-only"}) {
 		t.Fatalf("cindy usage sessions = %v, want the three merged sessions newest-first", ids)
+	}
+}
+
+// Cindy's Claude engine writes into Claude Code's own store. The JSONL
+// fallback and the usage module skip every session Cindy claims, so such a
+// transcript is listed and counted under Cindy alone. Claims cover hidden
+// rows, the other edition and a profile that is not the active one; a legacy
+// row storing a transcript path is read as Pi and claims nothing, and a
+// database that cannot be read contributes nothing without failing the
+// Claude scan.
+func TestClaudeReadersSkipCindyClaudeSessions(t *testing.T) {
+	home := t.TempDir()
+	directories := cindyStoreDirectories(runtime.GOOS)
+	globalStore := filepath.Join(home, filepath.FromSlash(directories[0]))
+	cnStore := filepath.Join(home, filepath.FromSlash(directories[1]))
+	project := filepath.Join(home, ".claude", "projects", cindyClaudeProjectKey("/tmp/project"))
+	transcript := func(id string, inputTokens int) string {
+		return fmt.Sprintf(`{"type":"user","sessionId":%[1]q,"cwd":"/tmp/project","timestamp":"2026-11-22T07:28:39.708Z","message":{"role":"user","content":[{"type":"text","text":"Prompt %[1]s"}]}}`+"\n"+
+			`{"type":"assistant","sessionId":%[1]q,"timestamp":"2026-11-22T07:28:46.465Z","message":{"role":"assistant","model":"claude-test","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":%[2]d,"output_tokens":20}}}`+"\n", id, inputTokens)
+	}
+	for id, inputTokens := range map[string]int{"claude-own": 1, "claude-global": 10, "claude-hidden": 100, "claude-cn": 1000, "claude-imported": 10000, "claude-legacy": 100000} {
+		writeFile(t, filepath.Join(project, id+".jsonl"), transcript(id, inputTokens))
+	}
+	writeCindyStore(t, globalStore, "global-owner", []string{
+		`INSERT INTO sessions VALUES ('global', 'Global Claude', '/tmp/project', 'active', NULL, 1, 2000, 'cc', 'claude-global')`,
+		// A hidden row still owns its transcript: it must not resurface under Claude Code.
+		`INSERT INTO sessions VALUES ('hidden', 'Hidden Claude', '/tmp/project', 'active', 1, 1, 1000, 'cc', 'claude-hidden')`,
+		`INSERT INTO sessions VALUES ('legacy', 'Legacy path', '/tmp/project', 'active', NULL, 1, 3000, 'cc', '` + filepath.Join(project, "claude-legacy.jsonl") + `')`,
+	})
+	writeCindyStore(t, cnStore, "cn-owner", []string{
+		`INSERT INTO sessions VALUES ('cn', 'CN Claude', '/tmp/project', 'active', NULL, 1, 4000, 'cc', 'claude-cn')`,
+	})
+	// Not the active profile (older database), yet it ran the session it names.
+	otherProfile := writeCindyStore(t, globalStore, "other-owner", []string{
+		`INSERT INTO sessions VALUES ('other', 'Other profile Claude', '/tmp/project', 'active', NULL, 1, 5000, 'cc', 'claude-imported')`,
+	})
+	setMtime(t, otherProfile, time.Now().Add(-time.Hour))
+	broken := filepath.Join(cnStore, "cindy-broken.db")
+	writeFile(t, broken, "not a database")
+	setMtime(t, broken, time.Now().Add(-time.Hour))
+
+	claims := cindyClaudeSessionClaims(home)
+	if len(claims) != 4 || !claims["claude-global"] || !claims["claude-hidden"] || !claims["claude-cn"] || !claims["claude-imported"] || claims["claude-legacy"] {
+		t.Fatalf("claims = %v, want the four Cindy Claude sessions and nothing else", claims)
+	}
+
+	results := ScanSessions(home)
+	claude := findResult(t, results, "claude")
+	claudeIDs := sessionIDs(claude.Sessions)
+	slices.Sort(claudeIDs)
+	if !slices.Equal(claudeIDs, []string{"claude-legacy", "claude-own"}) {
+		t.Fatalf("claude sessions = %v, want only Claude Code's own and the unclaimed legacy transcript", claudeIDs)
+	}
+	if ids := sessionIDs(findResult(t, results, "cindy").Sessions); !slices.Equal(ids, []string{"cn", "legacy", "global"}) {
+		t.Fatalf("cindy sessions = %v, want its visible sessions newest-first", ids)
+	}
+
+	report := ScanAllUsageDetailed(home)
+	if len(report.Failures) != 0 {
+		t.Fatalf("usage scan failed: %v", report.Failures)
+	}
+	inputs := map[string]float64{}
+	for _, record := range report.Scan.Records {
+		inputs[record.AgentID+"/"+record.SessionID] += record.InputTokens
+	}
+	if want := map[string]float64{"claude/claude-own": 1, "claude/claude-legacy": 100000, "cindy/global": 10, "cindy/cn": 1000}; !maps.Equal(inputs, want) {
+		t.Fatalf("input tokens by agent/session = %v, want %v", inputs, want)
+	}
+	usageAgents := map[string]int{}
+	for _, session := range report.Scan.Sessions {
+		usageAgents[session.AgentID]++
+	}
+	if usageAgents["claude"] != 2 || usageAgents["cindy"] != 3 {
+		t.Fatalf("usage sessions by agent = %v, want 2 claude and 3 cindy", usageAgents)
+	}
+}
+
+// The sessions-index.json fast path never opens the transcripts, so it skips
+// claimed sessions by id too; a project whose only indexed session is claimed
+// falls back to the JSONL listing, which skips the same file.
+func TestClaudeIndexFastPathSkipsCindyClaudeSessions(t *testing.T) {
+	home := t.TempDir()
+	directories := cindyStoreDirectories(runtime.GOOS)
+	indexed := func(project string, ids ...string) {
+		t.Helper()
+		entries := []map[string]any{}
+		for _, id := range ids {
+			file := filepath.Join(home, ".claude", "projects", project, id+".jsonl")
+			// Without a cwd line the fallback scan would drop the file, so a
+			// listed session proves the index was used.
+			writeFile(t, file, "{}\n")
+			entries = append(entries, map[string]any{"sessionId": id, "fullPath": file, "projectPath": "/tmp/" + project, "summary": "Indexed " + id})
+		}
+		raw, err := json.Marshal(map[string]any{"entries": entries})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(home, ".claude", "projects", project, "sessions-index.json"), string(raw))
+	}
+	indexed("-tmp-mixed", "claude-own", "claude-global")
+	indexed("-tmp-cindy-only", "claude-cn")
+	// Its only index entry claimed, the second project falls back to the JSONL
+	// listing, so give that file a real cwd line: the skip, not empty content,
+	// must be what keeps it out.
+	writeFile(t, filepath.Join(home, ".claude", "projects", "-tmp-cindy-only", "claude-cn.jsonl"),
+		`{"type":"user","cwd":"/tmp/-tmp-cindy-only","timestamp":"2026-11-22T07:28:39.708Z","message":{"role":"user","content":[{"type":"text","text":"Claimed"}]}}`+"\n")
+	writeCindyStore(t, filepath.Join(home, filepath.FromSlash(directories[0])), "global-owner", []string{
+		`INSERT INTO sessions VALUES ('global', 'Global Claude', '/tmp/-tmp-mixed', 'active', NULL, 1, 2000, 'cc', 'claude-global')`,
+	})
+	writeCindyStore(t, filepath.Join(home, filepath.FromSlash(directories[1])), "cn-owner", []string{
+		`INSERT INTO sessions VALUES ('cn', 'CN Claude', '/tmp/-tmp-cindy-only', 'active', NULL, 1, 4000, 'cc', 'claude-cn')`,
+	})
+
+	sessions, err := ScanClaude(filepath.Join(home, ".claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != "claude-own" || sessions[0].Title == nil || *sessions[0].Title != "Indexed claude-own" {
+		t.Fatalf("sessions = %+v, want only the indexed Claude Code session", sessions)
 	}
 }

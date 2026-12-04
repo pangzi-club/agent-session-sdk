@@ -132,6 +132,68 @@ func TestSessionIndexIncrementalSearchAndGet(t *testing.T) {
 	}
 }
 
+// Claude's indexed rows follow Cindy's claims. A claim that appears without a
+// change under ~/.claude (Cindy importing an existing Claude Code session)
+// rebuilds Claude's rows on the next refresh, while Cindy's other activity
+// leaves them alone.
+func TestSessionIndexClaudeRowsFollowCindyClaims(t *testing.T) {
+	home := t.TempDir()
+	globalStore := filepath.Join(home, filepath.FromSlash(cindyStoreDirectories(runtime.GOOS)[0]))
+	claimed := writeClaudeIndexFixture(t, home, "sess-claimed", "Imported into Cindy", "2026-11-06T02:25:32.506Z")
+	writeClaudeIndexFixture(t, home, "sess-own", "Claude Code's own", "2026-11-07T02:25:32.506Z")
+	index, err := OpenSessionIndex(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	claudeIDs := func() []string {
+		t.Helper()
+		results, err := index.List(SessionIndexQuery{AgentIDs: []string{"claude"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := sessionIDs(findResult(t, results, "claude").Sessions)
+		slices.Sort(ids)
+		return ids
+	}
+
+	if _, err := index.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if ids := claudeIDs(); !slices.Equal(ids, []string{"sess-claimed", "sess-own"}) {
+		t.Fatalf("claude rows = %v, want both sessions before Cindy claims one", ids)
+	}
+
+	// Cindy adopts an existing transcript; ~/.claude itself does not change.
+	writeCindyStore(t, globalStore, "owner", []string{
+		`INSERT INTO sessions VALUES ('cindy-session', 'Imported into Cindy', '/Users/demo/app', 'active', NULL, 1, 2000, 'cc', 'sess-claimed')`,
+	})
+	if stats, err := index.Refresh(); err != nil || stats.Scanned != 2 || stats.Skipped != len(agents)-2 {
+		t.Fatalf("refresh stats = %+v, err = %v, want claude and cindy re-scanned", stats, err)
+	}
+	if ids := claudeIDs(); !slices.Equal(ids, []string{"sess-own"}) {
+		t.Fatalf("claude rows = %v, want the claimed session gone", ids)
+	}
+	if _, err := index.Get("claude", "sess-claimed"); err == nil {
+		t.Fatal("claimed session still indexed under claude")
+	}
+	if session, err := index.Get("cindy", "cindy-session"); err != nil || session.FilePath == nil || *session.FilePath != claimed {
+		t.Fatalf("cindy row = %+v, %v, want the claimed transcript", session, err)
+	}
+
+	// Cindy's other activity leaves Claude's rows alone.
+	writeCindyStore(t, globalStore, "other-owner", []string{
+		`INSERT INTO sessions VALUES ('cindy-session', 'Imported into Cindy', '/Users/demo/app', 'active', NULL, 1, 2000, 'cc', 'sess-claimed')`,
+		`INSERT INTO sessions VALUES ('cindy-codex', 'Codex session', '/Users/demo/app', 'active', NULL, 1, 1000, 'codex', 'rollout-x')`,
+	})
+	if stats, err := index.Refresh(); err != nil || stats.Scanned != 1 || stats.Skipped != len(agents)-1 {
+		t.Fatalf("refresh stats = %+v, err = %v, want only cindy re-scanned", stats, err)
+	}
+	if ids := claudeIDs(); !slices.Equal(ids, []string{"sess-own"}) {
+		t.Fatalf("claude rows = %v, want them left alone", ids)
+	}
+}
+
 func TestSessionIndexRefreshReportsFailureAndRetainsRows(t *testing.T) {
 	home := t.TempDir()
 	writeClaudeIndexFixture(t, home, "sess-1", "Keep me", "2026-11-06T02:25:32.506Z")

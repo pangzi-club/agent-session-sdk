@@ -71,6 +71,30 @@ Each store still picks its own active profile (`cindy-*.db` plus
 `owners/`), so the account boundary described below applies per edition and
 never merges profiles across stores.
 
+## Claude's shared store
+
+Claude Code is the one engine whose transcripts Cindy does not keep to itself:
+a `cc` session is written into Claude Code's own store (`~/.claude/projects`,
+or `$CLAUDE_CONFIG_DIR`), so the `claude` agent would read the same file a
+second time and count its tokens, requests and cost again. The Claude readers
+therefore skip every session a Cindy profile claims:
+
+- `cindyClaudeSessionClaims` (`cindy.go`) collects the `sdk_session_id` of each
+  `cc` row from every profile database of both editions under the same home —
+  hidden rows included, since a session Cindy hides must not resurface as
+  Claude Code's. A legacy row that stores a transcript path is read as Pi here
+  and claims nothing.
+- Claude Code's session list (index fast path and JSONL fallback) and its
+  usage module skip those ids, so the transcript is listed and counted once,
+  under Cindy.
+- A profile database that cannot be read contributes no claims instead of
+  failing the Claude scan; its sessions are then listed under Claude Code
+  until it is readable again.
+- The session index folds a hash of the claims into Claude's store signature
+  (`cindyClaudeClaimsSignature`), so a claim that changes without a change
+  under `~/.claude` — Cindy adopting an existing Claude Code transcript —
+  still rebuilds Claude's rows, while Cindy's other activity leaves them alone.
+
 ## Session scanning
 
 The scanner opens the selected database read-only, reads `sessions` ordered by

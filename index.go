@@ -18,7 +18,7 @@ import (
 
 const (
 	sessionIndexSchemaVersion  = 1
-	sessionIndexScannerVersion = 3
+	sessionIndexScannerVersion = 4
 )
 
 // SessionIndex is a derived SQLite index over an effective home directory. The
@@ -162,7 +162,7 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 	for i, def := range selected {
 		stores := agentStorePaths(index.home, def)
 		result := scanResult{def: def, stores: stores, storeRoot: strings.Join(stores, "; ")}
-		result.before, result.signatureErr = agentStoresSignature(def, stores)
+		result.before, result.signatureErr = agentStoresSignature(index.home, def, stores)
 		results[i] = result
 		if result.signatureErr != nil {
 			continue
@@ -186,7 +186,7 @@ func (index *SessionIndex) Refresh(agentIDs ...string) (RefreshStats, error) {
 		go func(i int, result scanResult) {
 			defer wg.Done()
 			result.sessions, result.scanErr = scanAgentStores(result.def, presentStores(result.stores))
-			result.after, result.signatureErr = agentStoresSignature(result.def, result.stores)
+			result.after, result.signatureErr = agentStoresSignature(index.home, result.def, result.stores)
 			results[i] = result
 		}(i, result)
 	}

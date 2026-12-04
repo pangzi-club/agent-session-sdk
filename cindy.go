@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -371,6 +372,70 @@ func cindyClaudeProjectKey(workspace string) string {
 func regularFile(file string) bool {
 	info, err := os.Stat(file)
 	return err == nil && info.Mode().IsRegular()
+}
+
+// cindyClaudeSessionClaims lists the Claude-native session ids that Cindy's
+// Claude engine wrote into the shared ~/.claude store: the sdk_session_id of
+// every cc row, across both editions and every profile under home. Claude
+// Code's readers skip these ids, so such a session is listed and counted
+// under Cindy alone. Hidden rows keep claiming their transcript (a session
+// Cindy hides must not resurface as Claude Code's), while a legacy row that
+// stores a transcript path is read as Pi here and claims nothing. A profile
+// that cannot be read contributes no claims instead of failing the Claude
+// scan, which then lists those sessions as before.
+func cindyClaudeSessionClaims(home string) map[string]bool {
+	claims := map[string]bool{}
+	for _, relative := range cindyStoreDirectories(runtime.GOOS) {
+		store := resolveAgentStore(home, "cindy", relative)
+		databases, err := ListFilesE(store, ".db", false)
+		if err != nil {
+			continue
+		}
+		for _, database := range databases {
+			if !strings.HasPrefix(filepath.Base(database), "cindy-") {
+				continue
+			}
+			for _, row := range cindyClaudeRows(database) {
+				id := AsString(row["sdk_session_id"])
+				if id == nil || *id == "" || cindyStoredPathIsAbsolute(*id) {
+					continue
+				}
+				claims[*id] = true
+			}
+		}
+	}
+	return claims
+}
+
+// cindyClaudeRows reads the Claude session ids one profile database claims.
+// A database that cannot be read or queried is unknown here, not empty for
+// good: the caller simply keeps the claims of the other profiles.
+func cindyClaudeRows(database string) []map[string]any {
+	db, err := OpenSQLite(database)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	rows, err := QueryMaps(db, "SELECT sdk_session_id FROM sessions WHERE agent_kind = 'cc' AND sdk_session_id IS NOT NULL")
+	if err != nil {
+		return nil
+	}
+	return rows
+}
+
+// cindyClaudeClaimsSignature hashes the claimed ids. Claude's indexed rows
+// depend on them, so folding the hash into Claude's store signature rebuilds
+// those rows when a claim changes without a change under ~/.claude (Cindy
+// importing an existing Claude Code session), while Cindy's other activity
+// leaves Claude's rows alone.
+func cindyClaudeClaimsSignature(home string) string {
+	claims := cindyClaudeSessionClaims(home)
+	ids := make([]string, 0, len(claims))
+	for id := range claims {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return Sha256Hex(strings.Join(ids, "\x00"))
 }
 
 // cindyCodexTranscript maps a stored Codex session ID onto the rollout file in

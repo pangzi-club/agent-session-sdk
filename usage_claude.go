@@ -13,7 +13,10 @@ import (
 )
 
 func scanClaudeUsage(agentDir string) (*usageModuleResult, error) {
-	sessions, err := ScanClaude(agentDir)
+	// Sessions Cindy claims are skipped like in ScanClaude, so their tokens
+	// are counted under Cindy alone.
+	claims := cindyClaudeSessionClaims(claudeHomeForStore(agentDir))
+	sessions, err := scanClaudeStore(agentDir, claims)
 	if err != nil {
 		return nil, err
 	}
@@ -23,7 +26,7 @@ func scanClaudeUsage(agentDir string) (*usageModuleResult, error) {
 	}
 	var records []UsageRecord
 	for _, projectDir := range projectDirs {
-		projectRecords, err := scanClaudeProjectUsage(projectDir)
+		projectRecords, err := scanClaudeProjectUsage(projectDir, claims)
 		if err != nil {
 			return nil, err
 		}
@@ -32,7 +35,9 @@ func scanClaudeUsage(agentDir string) (*usageModuleResult, error) {
 	return &usageModuleResult{sessions: sessions, records: records}, nil
 }
 
-func scanClaudeProjectUsage(projectDir string) ([]UsageRecord, error) {
+// scanClaudeProjectUsage streams every transcript of one project directory
+// except those named in claims.
+func scanClaudeProjectUsage(projectDir string, claims map[string]bool) ([]UsageRecord, error) {
 	entries, err := os.ReadDir(projectDir)
 	if err != nil {
 		return nil, err
@@ -40,6 +45,9 @@ func scanClaudeProjectUsage(projectDir string) ([]UsageRecord, error) {
 	var out []UsageRecord
 	for _, entry := range entries {
 		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".jsonl") {
+			if claims[claudeSessionID(entry.Name())] {
+				continue
+			}
 			records, err := scanClaudeFileUsage(filepath.Join(projectDir, entry.Name()))
 			if err != nil {
 				return nil, err
